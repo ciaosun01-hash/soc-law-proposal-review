@@ -1,0 +1,4 @@
+interface:
+  display_name: "社科与法学开题审查"
+  short_description: "按本科、研究生或基础版审查开题，写清具体改法，生成原生批注、意见表和审查结论"
+  default_prompt: "请用 $soc-law-proposal-review 按指定档次审查这份开题报告，保留教师修订，在每处问题批注写清怎么改和改成什么样，并拟写审查结论。"
