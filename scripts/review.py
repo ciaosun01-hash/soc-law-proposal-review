@@ -21,17 +21,18 @@ from native_comments import annotate, extract
 from replies import list_comments, reply
 
 LEVELS = ("本科", "研究生", "基础版")
-ALIASES = {"混子版": "基础版", "基础修改版": "基础版"}
+ALIASES = {"基础修改版": "基础版"}
 DIMS = ("选题依据与价值", "核心问题与边界", "文献综述与评述", "概念与论证思路",
         "方法与材料", "提纲与问题对应", "法源与文献时效", "预期贡献与工作量",
         "研究条件与合规", "进度与预案")
+FRAME_STEPS = ("发现问题", "分析问题", "解决问题")
 GRADES = ("必须修改", "建议修改", "通过")
 PREFIX = dict(zip(GRADES, ("必须改", "建议改", "保留")))
 PENDING = "待补材料"
 OPINIONS = ("同意开题", "修改后同意开题", "重新开题", "暂缓判断")
-CONFIRM = "教师确认或调整意见　___________________________________"
+CONFIRM = "审阅人确认或调整意见　___________________________________"
 PLAN, ORIGINAL, THREADS = "审查底稿.json", "原文定位.json", "原批注.json"
-TABLE, LIST, COPY = "开题审查意见表.docx", "三级问题清单.md", "开题报告_导师批注.docx"
+TABLE, LIST, COPY = "开题审查意见表.docx", "三级问题清单.md", "开题报告_审阅批注.docx"
 
 
 def digest(path):
@@ -76,6 +77,8 @@ def prepare(args):
     }
     if level == "基础版":
         data["培养层次"] = degree or "本科"
+        if args.docx:
+            data["研究框架"] = dict.fromkeys(FRAME_STEPS, "")
     if args.docx:
         paras = extract(args.docx)
         if not paras:
@@ -109,7 +112,7 @@ def check_action(action, result, tag):
     check(action.strip() != result.strip(), f"{tag} 完成标志不能照抄做法")
 
 
-def student_note(row, note, code, simple):
+def student_note(row, note, code, simple, framework=None):
     grade, tag = row["等级"], f"〔{code}〕"
     kind = note.get("类型", PREFIX[grade])
     check(kind == PREFIX[grade] or (kind == "提问式" and grade == "建议修改"),
@@ -121,12 +124,25 @@ def student_note(row, note, code, simple):
     if grade == "通过" and "做法" not in note:
         text = hint.strip() or row["依据"].strip()
     else:
-        how = note.get("做法", row["修改"])
+        if framework is not None and grade in GRADES[:2]:
+            check(isinstance(framework, dict), "〔06〕请按底稿填写研究框架的三个环节")
+            lines = []
+            for step in FRAME_STEPS:
+                line = framework.get(step)
+                check(filled(line), f"〔06〕研究框架缺少“{step}”的逐章改法，请补入研究内容总批")
+                lines.append(line.strip())
+            check(len(set(lines)) == len(lines), "〔06〕三个环节需要分别写明各章任务")
+            opening = note.get("做法", "")
+            check(isinstance(opening, str), "〔06〕总批开头请填写文字")
+            how = "\n".join(filter(None, [opening.strip(), *lines]))
+        else:
+            how = note.get("做法", row["修改"])
         done = note.get("结果", row["验收"])
         check_action(how, done, tag)
         parts = [hint, how, done]
         # 兼容旧底稿。单写“文字”不能绕开做法与完成标志。
-        text = "".join(dict.fromkeys(
+        sep = "\n" if framework is not None else ""
+        text = sep.join(dict.fromkeys(
             s.strip() if s.strip().endswith(("。","？","！","…",".","!","?")) else s.strip()+"。"
             for s in parts if s.strip()))
     if simple:
@@ -161,20 +177,29 @@ def prepare_notes(data, need_notes):
         row["编号"] = code
         if not need_notes:
             continue
+        # 新基础版底稿的第06项首条承担框架总批。旧底稿和局部批注沿用原格式。
+        overall = data["档次"] == "基础版" and code == "06" and "研究框架" in data
         note = row.get("批注")
         if not note:
-            if grade in GRADES[:2]:
+            if grade in GRADES[:2] or (overall and grade == "通过"):
                 why = row.get("未批注原因")
-                check(filled(why), f"{tag} 请补批注锚点或未批注原因")
+                label = "研究内容框架总批" if overall else "批注"
+                check(filled(why), f"〔{code}〕请补{label}锚点或未批注原因")
                 skipped.append(f"{code}　{why}")
             continue
         check(grade and isinstance(note, dict), f"{tag} 批注字段不正确")
-        text = student_note(row, note, code, data["档次"] == "基础版")
+        if overall:
+            check(isinstance(data["研究框架"], dict), "〔06〕请保留研究框架的三个字段")
+        text = student_note(row, note, code, data["档次"] == "基础版",
+                            data["研究框架"] if overall else None)
         if "回复" in note:
-            check("pid" not in note and "anchor" not in note, f"{tag} 回复和新建批注只能选一种")
+            check(not {"pid", "anchor", "end_pid"}.intersection(note), f"{tag} 回复和新建批注只能选一种")
             notes.append(dict(reply_to=str(note["回复"]), text=text))
         else:
-            notes.append(dict(pid=note["pid"], anchor=note["anchor"], text=text))
+            item = dict(pid=note["pid"], anchor=note["anchor"], text=text)
+            if "end_pid" in note:
+                item["end_pid"] = note["end_pid"]
+            notes.append(item)
     missing = [d for d in DIMS if not seen[d]]
     check(not missing, "缺少维度 " + "、".join(missing))
     return notes, skipped
@@ -183,7 +208,6 @@ def prepare_notes(data, need_notes):
 def validate(data, args):
     check(isinstance(data, dict) and data.get("档次") in LEVELS, "请选择本科、研究生或基础版")
     check(level_name(data) in LEVELS[:2], "培养层次应为本科或研究生")
-    check("混子" not in json.dumps(data,ensure_ascii=False), "请使用中性档名和评语")
     check(digest(args.docx) == data["校验值"], "请使用初始化时同一版原稿，换稿后需重新定位")
     for key in ("题目", "专业", "日期", "审查范围", "校规依据"):
         check(filled(data.get(key)), f"请填写{key}")
@@ -200,7 +224,7 @@ def validate(data, args):
     decision = data.get("结论")
     check(isinstance(decision, dict) and decision.get("建议") in OPINIONS, "请拟定开题建议")
     body = decision.get("审查意见")
-    check(filled(body) and body.strip() not in OPINIONS and "待教师确认" not in body
+    check(filled(body) and body.strip() not in OPINIONS and "待审阅人确认" not in body
           and "【待补" not in body, "请依据实际审查情况写出完整评语")
     ids = decision.get("依据编号")
     valid = {row["编号"]: row["等级"] for row in data["审查"]}
@@ -245,7 +269,7 @@ def checklist(data, skipped):
     if skipped:
         lines += ["## 未单独批注的事项", "", *["- " + x for x in skipped], ""]
     lead, body, refs = conclusion(data)
-    lines += ["## 审查结论（AI 拟稿，待教师确认）", "", f"**{lead}** {body}", "", refs, "",
+    lines += ["## 审查结论（AI 拟稿，待审阅人确认）", "", f"**{lead}** {body}", "", refs, "",
               "本清单含未公开的开题材料，仅供审阅与修改。", ""]
     return "\n".join(lines)
 
@@ -371,7 +395,7 @@ def make_table(data, path):
          [3.5, 3.1, 4.45, 2.45, 3], data["对照"])
     doc.add_heading("三、来源与时效核验", 1)
     grid(doc, ["核验对象", "状态", "出处与日期", "发现及影响"], [3.4, 2.25, 5.25, 5.6], data["核验"])
-    doc.add_heading("四、审查结论（AI 拟稿，待教师确认）", 1)
+    doc.add_heading("四、审查结论（AI 拟稿，待审阅人确认）", 1)
     lead, body, refs = conclusion(data)
     p = doc.add_paragraph()
     p.paragraph_format.keep_together = True
@@ -392,12 +416,12 @@ def make_table(data, path):
     style_run(confirm, CONFIRM, True, 11)
     sign = doc.add_paragraph()
     sign.paragraph_format.space_before = Pt(48)
-    style_run(sign, "教师签名　________________　　　日期　____ 年 ____ 月 ____ 日", size=11)
+    style_run(sign, "审阅人签名　________________　　　日期　____ 年 ____ 月 ____ 日", size=11)
     doc.save(path)
     saved = Document(path)
     check(len(saved.tables) == 3 and [len(t.rows) - 1 for t in saved.tables] ==
           [len(rows), len(data["对照"]), len(data["核验"])], "意见表行数不一致")
-    check(any(p.text == CONFIRM for p in saved.paragraphs), "教师确认位缺失")
+    check(any(p.text == CONFIRM for p in saved.paragraphs), "审阅人确认位缺失")
     check(any(p.text == lead + body for p in saved.paragraphs), "审查结论回读失败")
     for table, expected in zip(saved.tables, (rows, data["对照"], data["核验"])):
         for tr, values in zip(list(table.rows)[1:], expected):

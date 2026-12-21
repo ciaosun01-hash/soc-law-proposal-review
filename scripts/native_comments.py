@@ -22,6 +22,9 @@ CHARS = {W + "tab": "\t", W + "br": "\n", W + "cr": "\n",
          W + "noBreakHyphen": "\u2011", W + "softHyphen": "\u00ad"}
 SAFE = set(CHARS) | {W + "rPr", W + "t"}
 MARKS = (W + "commentRangeStart", W + "commentRangeEnd", W + "commentReference")
+CONTAINERS = {W + s for s in ("body", "tbl", "tr", "tc", "document")}
+UNSAFE_PROPS = {W + s for s in ("ins", "del", "moveFrom", "moveTo", "vanish", "webHidden",
+                               "sectPr", "pPrChange", "rPrChange", "numberingChange")}
 
 
 def _read(z, name):
@@ -63,8 +66,23 @@ def extract(path):
                 for pid, p in _paragraphs(_read(z, DOC)).items()]
 
 
+def _whole_paras(paras, pid, end_pid):
+    """按原文定位取连续整段。段号跳过空段，因此还要核对 XML 相邻关系。"""
+    if not isinstance(end_pid, str) or end_pid not in paras:
+        raise ValueError(f"{pid} 的结束段号 end_pid 无效，请重新提取原件")
+    ids = list(paras)
+    span = ids[ids.index(pid):ids.index(end_pid) + 1]
+    start = paras[pid]
+    if (len(span) < 2 or start.getparent().tag not in (W + "body", W + "tc")
+            or any(a.tag not in CONTAINERS for a in start.iterancestors())
+            or any(paras[a].getnext() is not paras[b] for a, b in zip(span, span[1:]))):
+        raise ValueError(f"{pid} 至 {end_pid} 必须是正文或同一单元格内顺序相邻的非空段落")
+    return span
+
+
 def _plan(paras, notes):
     groups = defaultdict(list)
+    ranges, reserved = {}, set()
     for i, note in enumerate(notes, 1):
         if not isinstance(note, dict) or not all(isinstance(note.get(k), str) and note[k].strip()
                                                 for k in ("pid", "anchor", "text")):
@@ -72,6 +90,15 @@ def _plan(paras, notes):
         pid, anchor = note["pid"], note["anchor"]
         if pid not in paras:
             raise ValueError(f"第 {i} 条批注找不到段号 {pid}，请重新提取原件")
+        if "end_pid" in note:
+            span = _whole_paras(paras, pid, note["end_pid"])
+            if anchor != "\n".join(_text(paras[k]) for k in span):
+                raise ValueError(f"第 {i} 条跨段批注须用单个换行拼接各段完整原文")
+            if any(k in reserved or k in groups for k in span):
+                raise ValueError(f"第 {i} 条跨段批注与其他批注重叠，请合并或另选锚点")
+            reserved.update(span)
+            ranges[i - 1] = span
+            continue
         text = _text(paras[pid])
         start = text.find(anchor)
         if start < 0:
@@ -79,10 +106,10 @@ def _plan(paras, notes):
         if text.find(anchor, start + 1) >= 0:
             raise ValueError(f"第 {i} 条批注在 {pid} 有多个匹配，请延长锚点")
         end = start + len(anchor)
-        if any(start < b and end > a for a, b, _ in groups[pid]):
+        if pid in reserved or any(start < b and end > a for a, b, _ in groups[pid]):
             raise ValueError(f"第 {i} 条批注与 {pid} 的其他批注重叠，请合并或另选锚点")
         groups[pid].append((start, end, i - 1))
-    return groups
+    return groups, ranges
 
 
 def _split(run, pos):
@@ -117,6 +144,30 @@ def _field_runs(doc):
     return runs
 
 
+def _commented_runs(doc):
+    # 原批注可能跨越整个选区，起止标记都在选区外。
+    active, runs = set(), set()
+    for e in doc.iter(MARKS[0], MARKS[1], W + "r"):
+        if e.tag == MARKS[0]:
+            active.add(e.get(W + "id"))
+        elif e.tag == MARKS[1]:
+            active.discard(e.get(W + "id"))
+        elif active:
+            runs.add(e)
+    return runs
+
+
+def _mark_whole(paras, span, cid, protected):
+    # 不拆段、不拆 run，整批先检查，再在首尾各插一个标记。
+    for pid in span:
+        p = paras[pid]
+        if (any(c.tag not in (W + "pPr", W + "r") for c in p)
+                or any(r in protected or any(x.tag not in SAFE for x in r) for r in p.findall(W + "r"))
+                or any(e.tag in UNSAFE_PROPS for e in p.iter())):
+            raise ValueError(f"{pid} 含域、已有批注、修订、标记或复杂对象，不能作跨段选区")
+    _markers(paras[span[0]].find(W + "r"), paras[span[-1]][-1], cid)
+
+
 def _mark(p, pid, start, end, cid, fields):
     parts, pos = [], 0
     for child in p:
@@ -124,11 +175,10 @@ def _mark(p, pid, start, end, cid, fields):
         if start < stop and pos < end:
             parts.append((child, pos, stop))
         pos = stop
-    if (not parts or any(a.tag not in {W + s for s in ("body", "tbl", "tr", "tc", "document")}
-                         for a in p.iterancestors())
+    if (not parts or any(a.tag not in CONTAINERS for a in p.iterancestors())
             or any(c.tag != W + "r" or c in fields or any(x.tag not in SAFE for x in c)
                    or c.find(W + "rPr/" + W + "vanish") is not None for c, _, _ in parts)):
-        raise ValueError(f"{pid} 的锚点涉及域、链接、修订、标记或复杂对象，请另选连续的普通文字")
+        raise ValueError(f"{pid} 的锚点涉及域、已有批注、链接、修订、标记或复杂对象，请另选连续的普通文字")
     left, lo, _ = parts[0]
     right, _, hi = parts[-1]
     if end < hi:
@@ -138,6 +188,10 @@ def _mark(p, pid, start, end, cid, fields):
         if right is left:
             right = new
         left = new
+    _markers(left, right, cid)
+
+
+def _markers(left, right, cid):
     left.addprevious(ET.Element(MARKS[0], {W + "id": cid}))
     close = ET.Element(MARKS[1], {W + "id": cid})
     right.addnext(close)
@@ -191,16 +245,28 @@ def _verify(stream, before, old, expected, author):
         if before != {k: _text(p) for k, p in paras.items()}:
             raise ValueError("批注后原文发生变化")
         entries = comments.findall(W + "comment")
-        if len(entries) != old + len(expected):
+        if len(entries) != len(old) + len(expected):
             raise ValueError("批注数量核对失败")
-        for c, (cid, note) in zip(entries[old:], expected.items()):
+        if any(ET.tostring(a) != ET.tostring(b) for a, b in zip(old, entries)):
+            raise ValueError("原有批注发生变化")
+        for c, (cid, note) in zip(entries[len(old):], expected.items()):
             if (c.get(W + "id") != cid or c.get(W + "author") != author or _text(c) != note["text"]):
                 raise ValueError(f"批注 {cid} 的作者或内容核对失败")
             start, end, ref = ([e for e in doc.iter(tag) if e.get(W + "id") == cid] for tag in MARKS)
             p = paras[note["pid"]]
+            q = paras[note.get("end_pid", note["pid"])]
             if not (len(start) == len(end) == len(ref) == 1 and start[0].getparent() is p
-                    and end[0].getparent() is p and end[0].getnext() is ref[0].getparent()
-                    and "".join(_text(e) for e in p[p.index(start[0])+1:p.index(end[0])]) == note["anchor"]):
+                    and end[0].getparent() is q and end[0].getnext() is ref[0].getparent()
+                    and ref[0].getparent().tag == W + "r"):
+                raise ValueError(f"批注 {cid} 的范围标记或引用核对失败")
+            if p is q:
+                actual = "".join(_text(e) for e in p[p.index(start[0])+1:p.index(end[0])])
+            else:
+                span = _whole_paras(paras, note["pid"], note["end_pid"])
+                if start[0].getnext() is not p.find(W + "r") or ref[0].getparent() is not q[-1]:
+                    raise ValueError(f"批注 {cid} 未覆盖完整的首尾段")
+                actual = "\n".join(_text(paras[k]) for k in span)
+            if actual != note["anchor"]:
                 raise ValueError(f"批注 {cid} 的定位核对失败")
 
 
@@ -222,16 +288,18 @@ def annotate(src, dst, notes, author="开题审阅"):
         doc = _read(z, DOC)
         paras = _paragraphs(doc)
         before = {k: _text(p) for k, p in paras.items()}
-        groups = _plan(paras, notes)
+        groups, ranges = _plan(paras, notes)
         comments, rels, types = _parts(z, create=True)
         old = comments.findall(W + "comment")
         used = old + [e for e in doc.iter(*MARKS)]
-        first = max([-1] + [int(e.get(W + "id")) for e in used]) + 1
+        first = max([-1] + [int(e.get(W + "id", "")) for e in used]) + 1
         expected = {str(first + i): n for i, n in enumerate(notes)}
-        fields = _field_runs(doc)
+        protected = _field_runs(doc) | _commented_runs(doc)
+        for i, span in ranges.items():
+            _mark_whole(paras, span, str(first + i), protected)
         for pid, spans in groups.items():
             for a, b, i in sorted(spans, reverse=True):
-                _mark(paras[pid], pid, a, b, str(first + i), fields)
+                _mark(paras[pid], pid, a, b, str(first + i), protected)
         for cid, note in expected.items():
             _append(comments, cid, author, note["text"])
         changes = {DOC: doc, NOTES: comments}
@@ -244,7 +312,7 @@ def annotate(src, dst, notes, author="开题审阅"):
                     out.writestr(copy(info), z.read(info))
             for name, root in changes.items():
                 out.writestr(name, ET.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True))
-        _verify(tmp, before, len(old), expected, author)
+        _verify(tmp, before, old, expected, author)
         tmp.seek(0)
         target = dst.open("xb")
         try:
